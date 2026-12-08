@@ -102,9 +102,10 @@ SOBEL_Y = np.array(
 class ImageAudit:
     filepath: str
     filename: str
-    kelas: str           # Bercak, Blas, Hawar Daun, Hawar Pelepah, Tungro
+    kelas: str           # Bercak, Blas, Hawar Daun, Hawar Pelepah, Tungro (asal di sebelum_seleksi)
     kategori: str        # Berpenyakit atau Sehat
     source: str
+    kelas_final: str = ""  # Kelas tujuan akhir di hasil_seleksi (terisi jika TERPILIH_FINAL)
     width: int = 0
     height: int = 0
     file_size_kb: float = 0.0
@@ -315,17 +316,20 @@ def save_standardized_image(src_path: Path, dst_path: Path, max_side: int, jpeg_
         img.save(dst_path, format="JPEG", quality=jpeg_quality, optimize=True)
 
 
-def export_balanced_results(
+def export_selected_results(
     records: List[ImageAudit],
     output_dir: Path,
+    mode: str,
     max_per_class: Optional[int],
     resize_max: int,
     jpeg_quality: int,
-) -> Tuple[int, Dict[str, Dict[str, List[ImageAudit]]]]:
+) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, List[ImageAudit]]]]:
     """
-    Penyeimbangan KETAT 1:1 antara Berpenyakit dan Sehat di SETIAP kelas penyakit:
-      hasil_seleksi/<Kelas>/Berpenyakit -> tepat N citra terbaik
-      hasil_seleksi/<Kelas>/Sehat       -> tepat N citra sehat terbaik (unik, tidak dobel)
+    Ekspor citra yang lolos filter kualitas ke folder hasil_seleksi/ sesuai mode:
+      - 'seimbang'           : Semua 5 kelas punya jumlah IDENTIK (N Berpenyakit == N Sehat).
+      - 'seimbang-per-kelas' : Tiap kelas punya jumlah Berpenyakit == Sehat (1:1),
+                               tetapi jumlah antar kelas penyakit boleh berbeda.
+      - 'semua'              : Simpan seluruh citra bersih yang lolos filter tanpa pemotongan.
     """
     passed_diseased: Dict[str, List[ImageAudit]] = {c: [] for c in DISEASE_CLASSES}
     passed_healthy_by_cls: Dict[str, List[ImageAudit]] = {c: [] for c in DISEASE_CLASSES}
@@ -342,80 +346,113 @@ def export_balanced_results(
         passed_diseased[c].sort(key=lambda x: x.quality_score, reverse=True)
         passed_healthy_by_cls[c].sort(key=lambda x: x.quality_score, reverse=True)
 
-    # Kumpulkan pool sehat gabungan (untuk menjaga keseimbangan maksimal jika pembagian awal tidak rata)
     all_passed_healthy: List[ImageAudit] = []
     for c in DISEASE_CLASSES:
         all_passed_healthy.extend(passed_healthy_by_cls[c])
     all_passed_healthy.sort(key=lambda x: x.quality_score, reverse=True)
 
-    min_disease = min(len(passed_diseased[c]) for c in DISEASE_CLASSES)
-    max_healthy_per_cls = len(all_passed_healthy) // len(DISEASE_CLASSES)
-    n_balanced = min(min_disease, max_healthy_per_cls)
+    cap = max_per_class if (max_per_class is not None and max_per_class > 0) else None
+    selected_diseased: Dict[str, List[ImageAudit]] = {c: [] for c in DISEASE_CLASSES}
+    selected_healthy: Dict[str, List[ImageAudit]] = {c: [] for c in DISEASE_CLASSES}
 
-    if max_per_class is not None and max_per_class > 0:
-        n_balanced = min(n_balanced, max_per_class)
-
-    if n_balanced <= 0:
-        raise RuntimeError(
-            "Jumlah seimbang N=0! Periksa ambang filter atau isi folder sebelum_seleksi."
+    if mode == "seimbang":
+        min_disease = min(len(passed_diseased[c]) for c in DISEASE_CLASSES)
+        max_healthy_per_cls = len(all_passed_healthy) // len(DISEASE_CLASSES)
+        n_target = min(min_disease, max_healthy_per_cls)
+        if cap is not None:
+            n_target = min(n_target, cap)
+        if n_target <= 0:
+            raise RuntimeError(
+                "Jumlah seimbang N=0! Periksa ambang filter atau isi folder sebelum_seleksi."
+            )
+        print(
+            f"\n[MODE: SEIMBANG TOTAL 1:1] Min berpenyakit={min_disease:,} | "
+            f"Kuota sehat unik/kelas={max_healthy_per_cls:,} -> "
+            f"TARGET: N = {n_target:,} per subfolder (Total {10 * n_target:,} citra unik)",
+            flush=True,
         )
+        # Prioritaskan sehat dari kelasnya, lengkapi dari surplus sehat unik kelas lain
+        used_h: set[str] = set()
+        surplus_h: List[ImageAudit] = []
+        for c in DISEASE_CLASSES:
+            selected_diseased[c] = passed_diseased[c][:n_target]
+            take_h = passed_healthy_by_cls[c][:n_target]
+            selected_healthy[c].extend(take_h)
+            for r in take_h:
+                used_h.add(r.filepath)
+            surplus_h.extend(passed_healthy_by_cls[c][n_target:])
+        surplus_h.sort(key=lambda x: x.quality_score, reverse=True)
+        idx_s = 0
+        for c in DISEASE_CLASSES:
+            while len(selected_healthy[c]) < n_target:
+                cand = surplus_h[idx_s]
+                idx_s += 1
+                if cand.filepath not in used_h:
+                    selected_healthy[c].append(cand)
+                    used_h.add(cand.filepath)
 
-    print(
-        f"\n[BALANCING] Min kelas berpenyakit={min_disease:,} | "
-        f"Kuota sehat unik per kelas={max_healthy_per_cls:,} -> "
-        f"TARGET FINAL SEIMBANG: N = {n_balanced:,} per subfolder "
-        f"({n_balanced:,} Berpenyakit + {n_balanced:,} Sehat x 5 kelas = {10 * n_balanced:,} citra)",
-        flush=True,
-    )
+    elif mode == "seimbang-per-kelas":
+        # Tiap kelas 1:1 (Berpenyakit == Sehat), dialokasikan proporsional dari pool sehat unik
+        # Mulai dari jumlah penyakit (dibatasi cap), lalu turunkan secara merata jika total > stok sehat
+        targets = {
+            c: (min(len(passed_diseased[c]), cap) if cap is not None else len(passed_diseased[c]))
+            for c in DISEASE_CLASSES
+        }
+        total_h_avail = len(all_passed_healthy)
+        while sum(targets.values()) > total_h_avail:
+            # Kurangi kelas dengan target terbesar 1 demi 1 hingga pas dengan stok sehat unik
+            max_c = max(DISEASE_CLASSES, key=lambda c: targets[c])
+            targets[max_c] -= 1
+        print(f"\n[MODE: SEIMBANG 1:1 PER KELAS] Target per kelas: {targets}", flush=True)
+        used_h = set()
+        surplus_h = []
+        for c in DISEASE_CLASSES:
+            t_c = targets[c]
+            selected_diseased[c] = passed_diseased[c][:t_c]
+            take_h = passed_healthy_by_cls[c][:t_c]
+            selected_healthy[c].extend(take_h)
+            for r in take_h:
+                used_h.add(r.filepath)
+            surplus_h.extend(passed_healthy_by_cls[c][t_c:])
+        surplus_h.sort(key=lambda x: x.quality_score, reverse=True)
+        idx_s = 0
+        for c in DISEASE_CLASSES:
+            while len(selected_healthy[c]) < targets[c]:
+                cand = surplus_h[idx_s]
+                idx_s += 1
+                if cand.filepath not in used_h:
+                    selected_healthy[c].append(cand)
+                    used_h.add(cand.filepath)
+
+    elif mode == "semua":
+        print("\n[MODE: SEMUA LOLOS (TANPA PENYEIMBANGAN)] Menyimpan seluruh citra bersih yang lolos filter.", flush=True)
+        for c in DISEASE_CLASSES:
+            selected_diseased[c] = passed_diseased[c][:cap] if cap is not None else list(passed_diseased[c])
+            selected_healthy[c] = passed_healthy_by_cls[c][:cap] if cap is not None else list(passed_healthy_by_cls[c])
+    else:
+        raise ValueError(f"Mode tidak dikenal: {mode}")
 
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Prioritaskan citra sehat yang memang berasal dari folder kelas tersebut;
-    # jika suatu kelas kurang dari N, lengkapi dari sisa sehat unik kelas lain.
-    selected_healthy: Dict[str, List[ImageAudit]] = {c: [] for c in DISEASE_CLASSES}
-    used_healthy_paths: set[str] = set()
-    surplus_healthy: List[ImageAudit] = []
-
-    for c in DISEASE_CLASSES:
-        take = passed_healthy_by_cls[c][:n_balanced]
-        selected_healthy[c].extend(take)
-        for r in take:
-            used_healthy_paths.add(r.filepath)
-        surplus_healthy.extend(passed_healthy_by_cls[c][n_balanced:])
-
-    surplus_healthy.sort(key=lambda x: x.quality_score, reverse=True)
-    surplus_idx = 0
-    for c in DISEASE_CLASSES:
-        while len(selected_healthy[c]) < n_balanced:
-            cand = surplus_healthy[surplus_idx]
-            surplus_idx += 1
-            if cand.filepath not in used_healthy_paths:
-                selected_healthy[c].append(cand)
-                used_healthy_paths.add(cand.filepath)
-
     selected_map: Dict[str, Dict[str, List[ImageAudit]]] = {}
+    counts_out: Dict[str, Dict[str, int]] = {}
     all_used_paths: set[str] = set()
 
     for cls in DISEASE_CLASSES:
-        sel_dis = passed_diseased[cls][:n_balanced]
-        sel_hea = selected_healthy[cls][:n_balanced]
-
-        assert len(sel_dis) == n_balanced, f"{cls}/Berpenyakit != {n_balanced}"
-        assert len(sel_hea) == n_balanced, f"{cls}/Sehat != {n_balanced}"
-
+        sel_dis = selected_diseased[cls]
+        sel_hea = selected_healthy[cls]
         selected_map[cls] = {"Berpenyakit": sel_dis, "Sehat": sel_hea}
+        counts_out[cls] = {"Berpenyakit": len(sel_dis), "Sehat": len(sel_hea)}
 
         for r in sel_dis:
             r.status = "TERPILIH_FINAL"
+            r.kelas_final = cls
             all_used_paths.add(r.filepath)
-        for r in passed_diseased[cls][n_balanced:]:
-            r.status = "LOLOS_CADANGAN"
-
         for r in sel_hea:
             r.status = "TERPILIH_FINAL"
-            r.kelas = cls  # pastikan tercatat pada kelas final tempat ia ditempatkan
+            r.kelas_final = cls
             all_used_paths.add(r.filepath)
 
         slug = cls.lower().replace(" ", "_")
@@ -431,32 +468,38 @@ def export_balanced_results(
         if r.status == "LOLOS_KUALITAS":
             r.status = "LOLOS_CADANGAN"
 
-    # VERIFIKASI KETAT (ASSERTIONS) — WAJIB SAMA PERSIS DI SEMUA KELAS!
-    assert len(all_used_paths) == 10 * n_balanced, "Terdeteksi file duplikat antar folder!"
+    # VERIFIKASI INTEGRITAS & KESEIMBANGAN SESUAI MODE
+    total_exported = sum(counts_out[c]["Berpenyakit"] + counts_out[c]["Sehat"] for c in DISEASE_CLASSES)
+    assert len(all_used_paths) == total_exported, "Terdeteksi file duplikat antar folder!"
     for cls in DISEASE_CLASSES:
         n_dis = len(list((output_dir / cls / "Berpenyakit").glob("*.jpg")))
         n_hea = len(list((output_dir / cls / "Sehat").glob("*.jpg")))
-        assert n_dis == n_balanced, f"Gagal verifikasi: {cls}/Berpenyakit = {n_dis} != {n_balanced}"
-        assert n_hea == n_balanced, f"Gagal verifikasi: {cls}/Sehat = {n_hea} != {n_balanced}"
-        assert n_dis == n_hea, f"Gagal verifikasi: {cls} tidak seimbang ({n_dis} vs {n_hea})"
+        assert n_dis == counts_out[cls]["Berpenyakit"]
+        assert n_hea == counts_out[cls]["Sehat"]
+        if mode in ("seimbang", "seimbang-per-kelas"):
+            assert n_dis == n_hea, f"Gagal verifikasi 1:1 pada {cls}: {n_dis} vs {n_hea}"
+    if mode == "seimbang":
+        ref_n = counts_out[DISEASE_CLASSES[0]]["Berpenyakit"]
+        for cls in DISEASE_CLASSES:
+            assert counts_out[cls]["Berpenyakit"] == ref_n and counts_out[cls]["Sehat"] == ref_n
 
     print(
-        f"[VERIFIED] 100% SEIMBANG! Seluruh 5 kelas memiliki tepat "
-        f"{n_balanced:,} Berpenyakit dan {n_balanced:,} Sehat (Total {10*n_balanced:,} citra unik).",
+        f"[VERIFIED] Ekspor selesai ({mode}) — Total {total_exported:,} citra bersih unik: {counts_out}",
         flush=True,
     )
-    return n_balanced, selected_map
+    return counts_out, selected_map
 
 
 def generate_reports_and_charts(
     records: List[ImageAudit],
     selected_map: Dict[str, Dict[str, List[ImageAudit]]],
-    n_balanced: int,
+    counts_out: Dict[str, Dict[str, int]],
+    mode: str,
     report_dir: Path,
     lap_threshold: float,
     tenengrad_threshold: float,
 ) -> Dict:
-    """Hasilkan laporan CSV, JSON, 4 grafik analisis, dan 3 contact-sheet visual sebelum vs sesudah."""
+    """Hasilkan laporan CSV, JSON, 4 grafik analisis, dan 2 contact-sheet visual sebelum vs sesudah."""
     report_dir.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame([asdict(r) for r in records])
 
@@ -469,7 +512,7 @@ def generate_reports_and_charts(
         for kat in SUB_CATEGORIES:
             sub = df[(df["kelas"] == cls) & (df["kategori"] == kat)]
             valid_sub = sub[sub["status"] != "HAPUS_RUSAK"]
-            final_sub = sub[sub["status"] == "TERPILIH_FINAL"]
+            final_sub = df[(df["kelas_final"] == cls) & (df["kategori"] == kat) & (df["status"] == "TERPILIH_FINAL")]
             rows.append({
                 "Kelas": cls,
                 "Kategori": kat,
@@ -493,20 +536,23 @@ def generate_reports_and_charts(
     for cls in DISEASE_CLASSES:
         sub_dis_raw = df[(df["kelas"] == cls) & (df["kategori"] == "Berpenyakit")]
         sub_hea_raw = df[(df["kelas"] == cls) & (df["kategori"] == "Sehat")]
-        sub_dis_fin = sub_dis_raw[sub_dis_raw["status"] == "TERPILIH_FINAL"]
-        sub_hea_fin = sub_hea_raw[sub_hea_raw["status"] == "TERPILIH_FINAL"]
+        sub_dis_fin = df[(df["kelas_final"] == cls) & (df["kategori"] == "Berpenyakit") & (df["status"] == "TERPILIH_FINAL")]
+        sub_hea_fin = df[(df["kelas_final"] == cls) & (df["kategori"] == "Sehat") & (df["status"] == "TERPILIH_FINAL")]
+        n_d = int(len(sub_dis_fin))
+        n_h = int(len(sub_hea_fin))
+        ratio_str = "1 : 1" if n_d == n_h else f"{n_d} : {n_h}"
         comp_rows.append({
             "Kelas_Penyakit": cls,
             "Sebelum_Berpenyakit": int(len(sub_dis_raw)),
             "Sebelum_Sehat": int(len(sub_hea_raw)),
             "Dihapus_Blur_Berpenyakit": int((sub_dis_raw["status"] == "HAPUS_BLUR").sum()),
             "Dihapus_Blur_Sehat": int((sub_hea_raw["status"] == "HAPUS_BLUR").sum()),
-            "Sesudah_Berpenyakit": int(len(sub_dis_fin)),
-            "Sesudah_Sehat": int(len(sub_hea_fin)),
-            "Selisih_Final": int(len(sub_dis_fin) - len(sub_hea_fin)),
-            "Rasio_Final": "1 : 1",
-            "Mean_Laplacian_Berpenyakit": round(float(sub_dis_fin["laplacian_var"].mean()), 2),
-            "Mean_Laplacian_Sehat": round(float(sub_hea_fin["laplacian_var"].mean()), 2),
+            "Sesudah_Berpenyakit": n_d,
+            "Sesudah_Sehat": n_h,
+            "Selisih_Final": int(n_d - n_h),
+            "Rasio_Final": ratio_str,
+            "Mean_Laplacian_Berpenyakit": round(float(sub_dis_fin["laplacian_var"].mean()), 2) if n_d else 0.0,
+            "Mean_Laplacian_Sehat": round(float(sub_hea_fin["laplacian_var"].mean()), 2) if n_h else 0.0,
         })
     comp_df = pd.DataFrame(comp_rows)
     comp_df.to_csv(report_dir / "perbandingan_sehat_vs_berpenyakit_per_kelas.csv", index=False, encoding="utf-8")
@@ -516,8 +562,12 @@ def generate_reports_and_charts(
     src_counts["Total"] = src_counts.sum(axis=1)
     src_counts.to_csv(report_dir / "kontribusi_per_sumber_dataset.csv", encoding="utf-8")
 
+    tot_dis_fin = sum(counts_out[c]["Berpenyakit"] for c in DISEASE_CLASSES)
+    tot_hea_fin = sum(counts_out[c]["Sehat"] for c in DISEASE_CLASSES)
+
     # 5. JSON ringkasan
     summary_json = {
+        "mode_seleksi": mode,
         "total_sebelum_seleksi": int(len(df)),
         "total_sebelum_berpenyakit": int((df["kategori"] == "Berpenyakit").sum()),
         "total_sebelum_sehat": int((df["kategori"] == "Sehat").sum()),
@@ -527,10 +577,9 @@ def generate_reports_and_charts(
         "total_dihapus_blur": int((df["status"] == "HAPUS_BLUR").sum()),
         "total_dihapus_duplikat": int((df["status"] == "HAPUS_DUPLIKAT").sum()),
         "total_lolos_kualitas": int(df["status"].isin(["TERPILIH_FINAL", "LOLOS_CADANGAN"]).sum()),
-        "target_seimbang_per_subfolder": n_balanced,
-        "total_hasil_seleksi_berpenyakit": n_balanced * len(DISEASE_CLASSES),
-        "total_hasil_seleksi_sehat": n_balanced * len(DISEASE_CLASSES),
-        "total_hasil_seleksi_keseluruhan": n_balanced * len(DISEASE_CLASSES) * 2,
+        "total_hasil_seleksi_berpenyakit": int(tot_dis_fin),
+        "total_hasil_seleksi_sehat": int(tot_hea_fin),
+        "total_hasil_seleksi_keseluruhan": int(tot_dis_fin + tot_hea_fin),
         "parameter_filter": {
             "laplacian_var_threshold": lap_threshold,
             "tenengrad_threshold": tenengrad_threshold,
@@ -540,6 +589,70 @@ def generate_reports_and_charts(
     }
     with open(report_dir / "ringkasan_seleksi.json", "w", encoding="utf-8") as f:
         json.dump(summary_json, f, indent=2, ensure_ascii=False)
+
+    # 6. File TXT ringkasan total data sebelum dan sesudah tiap kelas
+    lines = [
+        "==============================================================================",
+        "  LAPORAN TOTAL DATA SEBELUM DAN SESUDAH SELEKSI PER KELAS (DAUN PADI)",
+        "==============================================================================",
+        f"Mode Seleksi            : {mode}",
+        f"Ambang Blur Laplacian   : >= {lap_threshold}",
+        f"Ambang Blur Tenengrad   : >= {tenengrad_threshold}",
+        "",
+        "------------------------------------------------------------------------------",
+        "1. RINGKASAN PER KELAS PENYAKIT (BERPENYAKIT vs SEHAT)",
+        "------------------------------------------------------------------------------",
+        f"{'Kelas':<15} | {'Sebelum (Sakit)':>15} | {'Sebelum (Sehat)':>15} | {'Hapus Blur':>10} | {'Sesudah (Sakit)':>15} | {'Sesudah (Sehat)':>15} | {'Total Sesudah':>13}",
+        "-" * 116,
+    ]
+    for r in comp_rows:
+        cls = r["Kelas_Penyakit"]
+        seb_d = r["Sebelum_Berpenyakit"]
+        seb_h = r["Sebelum_Sehat"]
+        blur_tot = r["Dihapus_Blur_Berpenyakit"] + r["Dihapus_Blur_Sehat"]
+        ses_d = r["Sesudah_Berpenyakit"]
+        ses_h = r["Sesudah_Sehat"]
+        lines.append(
+            f"{cls:<15} | {seb_d:>15,d} | {seb_h:>15,d} | {blur_tot:>10,d} | {ses_d:>15,d} | {ses_h:>15,d} | {ses_d + ses_h:>13,d}"
+        )
+    lines.extend([
+        "-" * 116,
+        f"{'TOTAL':<15} | {summary_json['total_sebelum_berpenyakit']:>15,d} | {summary_json['total_sebelum_sehat']:>15,d} | {summary_json['total_dihapus_blur']:>10,d} | {tot_dis_fin:>15,d} | {tot_hea_fin:>15,d} | {tot_dis_fin + tot_hea_fin:>13,d}",
+        "",
+        "------------------------------------------------------------------------------",
+        "2. RINCIAN DETAIL PER SUBFOLDER (SEBELUM -> FILTER -> SESUDAH)",
+        "------------------------------------------------------------------------------",
+        f"{'Kelas':<14} | {'Kategori':<11} | {'Sebelum':>8} | {'Blur':>6} | {'Duplikat':>8} | {'Lainnya':>7} | {'Lolos':>7} | {'Final':>7} | {'Lap Seb':>8} | {'Lap Ses':>8}",
+        "-" * 112,
+    ])
+    for r in rows:
+        lain = r["Hapus_Rusak"] + r["Hapus_Resolusi_Kecil"] + r["Hapus_Gelap_Terang"]
+        lines.append(
+            f"{r['Kelas']:<14} | {r['Kategori']:<11} | {r['Sebelum_Seleksi']:>8,d} | {r['Hapus_Blur_Tidak_Jelas']:>6,d} | "
+            f"{r['Hapus_Duplikat']:>8,d} | {lain:>7,d} | {r['Lolos_Kualitas']:>7,d} | {r['Hasil_Seleksi_Final']:>7,d} | "
+            f"{r['Mean_Laplacian_Sebelum']:>8.1f} | {r['Mean_Laplacian_Sesudah']:>8.1f}"
+        )
+    lines.extend([
+        "-" * 112,
+        "",
+        "------------------------------------------------------------------------------",
+        "3. RINGKASAN KESELURUHAN",
+        "------------------------------------------------------------------------------",
+        f"Total Data Sebelum Seleksi        : {summary_json['total_sebelum_seleksi']:,} citra "
+        f"({summary_json['total_sebelum_berpenyakit']:,} Berpenyakit + {summary_json['total_sebelum_sehat']:,} Sehat)",
+        f"  - Dihapus (Blur / Tidak Jelas)  : {summary_json['total_dihapus_blur']:,} citra",
+        f"  - Dihapus (Duplikat MD5/dHash)  : {summary_json['total_dihapus_duplikat']:,} citra",
+        f"  - Dihapus (Gelap/Terang/Datar)  : {summary_json['total_dihapus_gelap_terang']:,} citra",
+        f"  - Dihapus (Resolusi Kecil)      : {summary_json['total_dihapus_resolusi_kecil']:,} citra",
+        f"  - Dihapus (File Korup/Rusak)    : {summary_json['total_dihapus_rusak']:,} citra",
+        f"Total Lolos Filter Kualitas       : {summary_json['total_lolos_kualitas']:,} citra",
+        f"Total Data Sesudah Seleksi (Final): {summary_json['total_hasil_seleksi_keseluruhan']:,} citra "
+        f"({tot_dis_fin:,} Berpenyakit + {tot_hea_fin:,} Sehat)",
+        "==============================================================================",
+    ])
+    txt_content = "\n".join(lines) + "\n"
+    (report_dir / "laporan_total_sebelum_sesudah.txt").write_text(txt_content, encoding="utf-8")
+    (report_dir.parent / "laporan_total_sebelum_sesudah.txt").write_text(txt_content, encoding="utf-8")
 
     # =========================================================================
     # VISUALISASI GRAFIK & CONTACT SHEET
@@ -552,7 +665,7 @@ def generate_reports_and_charts(
         "grid.alpha": 0.25,
     })
 
-    # --- GRAFIK 1: Sebelum Seleksi vs Hasil Seleksi per Kelas (Total Berpenyakit + Sehat) ---
+    # --- GRAFIK 1: Sebelum Seleksi vs Hasil Seleksi per Kelas ---
     fig, ax = plt.subplots(figsize=(12, 6), dpi=160)
     x = np.arange(len(DISEASE_CLASSES))
     w = 0.20
@@ -572,7 +685,7 @@ def generate_reports_and_charts(
             ax.annotate(f"{int(h):,}", xy=(bar.get_x() + bar.get_width() / 2, h),
                         xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
 
-    ax.set_title("Perbandingan Jumlah Data Sebelum Seleksi vs Hasil Seleksi per Kelas\n(Berpenyakit vs Sehat)", fontsize=13, fontweight="bold", pad=12)
+    ax.set_title(f"Perbandingan Jumlah Data Sebelum Seleksi vs Hasil Seleksi per Kelas (Mode: {mode})", fontsize=12.5, fontweight="bold", pad=12)
     ax.set_xticks(x)
     ax.set_xticklabels(DISEASE_CLASSES, fontsize=10.5, fontweight="bold")
     ax.set_ylabel("Jumlah Citra (File)", fontsize=11)
@@ -581,7 +694,7 @@ def generate_reports_and_charts(
     plt.savefig(report_dir / "grafik_01_sebelum_vs_sesudah.png", dpi=160)
     plt.close(fig)
 
-    # --- GRAFIK 2: Fokus Perbandingan Sehat vs Berpenyakit (Hasil Seleksi 1:1) ---
+    # --- GRAFIK 2: Fokus Perbandingan Sehat vs Berpenyakit (Hasil Seleksi) ---
     fig, ax = plt.subplots(figsize=(11, 5.5), dpi=160)
     x2 = np.arange(len(DISEASE_CLASSES))
     w2 = 0.34
@@ -594,10 +707,11 @@ def generate_reports_and_charts(
             ax.annotate(f"{int(h):,}", xy=(bar.get_x() + bar.get_width() / 2, h),
                         xytext=(0, 4), textcoords="offset points", ha="center", va="bottom", fontsize=10, fontweight="bold")
 
-    ax.set_ylim(0, n_balanced * 1.25)
+    max_y = max(max(ses_dis), max(ses_hea), 1)
+    ax.set_ylim(0, max_y * 1.25)
     ax.set_title(
-        f"Hasil Seleksi Seimbang 1:1 — Berpenyakit vs Sehat per Kelas\n"
-        f"({n_balanced:,} Berpenyakit & {n_balanced:,} Sehat per Kelas | Total {10*n_balanced:,} Citra Unik)",
+        f"Hasil Seleksi — Perbandingan Berpenyakit vs Sehat per Kelas (Mode: {mode})\n"
+        f"(Total Berpenyakit: {tot_dis_fin:,} | Total Sehat: {tot_hea_fin:,} | Grand Total: {tot_dis_fin+tot_hea_fin:,})",
         fontsize=12, fontweight="bold", pad=12,
     )
     ax.set_xticks(x2)
@@ -608,7 +722,7 @@ def generate_reports_and_charts(
     plt.savefig(report_dir / "grafik_02_perbandingan_sehat_vs_berpenyakit.png", dpi=160)
     plt.close(fig)
 
-    # --- GRAFIK 3: Distribusi Ketajaman (Laplacian & Tenengrad) Sebelum vs Sesudah ---
+    # --- GRAFIK 3: Distribusi Ketajaman (Laplacian & Tenengrad) ---
     fig, axes = plt.subplots(1, 2, figsize=(13, 5.2), dpi=160)
     valid_df = df[df["status"] != "HAPUS_RUSAK"]
     blur_df = df[df["status"] == "HAPUS_BLUR"]
@@ -697,22 +811,26 @@ def generate_reports_and_charts(
     for r_idx, cls in enumerate(DISEASE_CLASSES):
         dis_list = selected_map[cls]["Berpenyakit"]
         hea_list = selected_map[cls]["Sehat"]
-        dis_picks = [dis_list[int(i)] for i in np.linspace(0, len(dis_list) - 1, 3, dtype=int)]
-        hea_picks = [hea_list[int(i)] for i in np.linspace(0, len(hea_list) - 1, 3, dtype=int)]
+        dis_picks = [dis_list[int(i)] for i in np.linspace(0, len(dis_list) - 1, min(3, len(dis_list)), dtype=int)] if dis_list else []
+        hea_picks = [hea_list[int(i)] for i in np.linspace(0, len(hea_list) - 1, min(3, len(hea_list)), dtype=int)] if hea_list else []
         row_items = [(x, "Berpenyakit", "#B91C1C") for x in dis_picks] + [(x, "Sehat", "#047857") for x in hea_picks]
-        for c_idx, (rec, tag, col) in enumerate(row_items):
+        for c_idx in range(6):
             ax = axes[r_idx, c_idx]
             ax.axis("off")
-            try:
-                with Image.open(rec.filepath) as im:
-                    im = ImageOps.exif_transpose(im).convert("RGB")
-                    im.thumbnail((256, 256))
-                    ax.imshow(im)
-                ax.set_title(f"{tag}\nLap:{rec.laplacian_var:.0f} | Ten:{rec.tenengrad:.0f}", fontsize=8, color=col, fontweight="bold")
-            except Exception:
-                pass
+            if c_idx < len(row_items):
+                rec, tag, col = row_items[c_idx]
+                try:
+                    with Image.open(rec.filepath) as im:
+                        im = ImageOps.exif_transpose(im).convert("RGB")
+                        im.thumbnail((256, 256))
+                        ax.imshow(im)
+                    ax.set_title(f"{tag}\nLap:{rec.laplacian_var:.0f} | Ten:{rec.tenengrad:.0f}", fontsize=8, color=col, fontweight="bold")
+                except Exception:
+                    pass
             if c_idx == 0:
-                ax.text(-0.20, 0.5, f"{cls}\n({n_balanced} vs {n_balanced})", transform=ax.transAxes,
+                nd = counts_out[cls]["Berpenyakit"]
+                nh = counts_out[cls]["Sehat"]
+                ax.text(-0.20, 0.5, f"{cls}\n({nd:,} vs {nh:,})", transform=ax.transAxes,
                         fontsize=10.5, fontweight="bold", va="center", ha="right")
     fig.suptitle("SAMPEL HASIL SELEKSI: Citra Tajam & Jelas — Berpenyakit (Kiri) vs Sehat (Kanan)", fontsize=14, fontweight="bold", color="#065F46")
     plt.tight_layout(rect=[0.09, 0.01, 1, 0.96])
@@ -722,14 +840,42 @@ def generate_reports_and_charts(
     return summary_json
 
 
+def choose_mode_interactively() -> str:
+    """Menu interaktif terminal bagi user untuk memilih apakah data diseimbangkan atau tidak."""
+    print("\nPilih mode hasil seleksi:")
+    print("  [1] Seimbang Total 1:1    -> Semua 5 kelas jumlahnya SAMA PERSIS (Berpenyakit == Sehat == N)")
+    print("  [2] Seimbang per Kelas    -> Di tiap kelas Berpenyakit == Sehat (1:1), antar kelas boleh beda")
+    print("  [3] Tidak Diseimbangkan  -> Simpan SEMUA citra bersih yang lolos filter blur & duplikat")
+    while True:
+        ans = input("Masukkan pilihan [1/2/3] (default 1): ").strip()
+        if ans in ("", "1"):
+            return "seimbang"
+        if ans == "2":
+            return "seimbang-per-kelas"
+        if ans == "3":
+            return "semua"
+        print("Pilihan tidak valid, silakan ketik 1, 2, atau 3.")
+
+
 def main():
     base_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(
-        description="Seleksi Citra Blur/Tidak Jelas dari folder 'sebelum_seleksi' ke 'hasil_seleksi' secara seimbang 1:1."
+        description="Seleksi Citra Blur/Tidak Jelas dari folder 'sebelum_seleksi' ke 'hasil_seleksi' dengan opsi penyeimbangan."
     )
     parser.add_argument("--input-dir", type=Path, default=base_dir / "sebelum_seleksi", help="Folder input sebelum seleksi")
-    parser.add_argument("--output-dir", type=Path, default=base_dir / "hasil_seleksi", help="Folder output hasil seleksi bersih & seimbang")
+    parser.add_argument("--output-dir", type=Path, default=base_dir / "hasil_seleksi", help="Folder output hasil seleksi bersih")
     parser.add_argument("--report-dir", type=Path, default=base_dir / "laporan_seleksi", help="Folder output laporan & grafik")
+    parser.add_argument(
+        "--mode",
+        choices=["seimbang", "seimbang-per-kelas", "semua"],
+        default="seimbang",
+        help="Mode penyeimbangan output: 'seimbang' (default, 1:1 sama di semua kelas), 'seimbang-per-kelas' (1:1 per kelas), atau 'semua' (tanpa pemotongan)",
+    )
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Tampilkan menu interaktif di terminal untuk memilih mode seimbang / tidak seimbang",
+    )
     parser.add_argument("--eval-size", type=int, default=256, help="Ukuran normalisasi untuk evaluasi ketajaman (default: 256)")
     parser.add_argument("--min-dim", type=int, default=128, help="Sisi terpendek minimum piksel (default: 128)")
     parser.add_argument("--max-aspect", type=float, default=4.5, help="Rasio aspek maksimum (default: 4.5)")
@@ -739,16 +885,19 @@ def main():
     parser.add_argument("--max-brightness", type=float, default=235.0, help="Kecerahan maksimum (default: 235)")
     parser.add_argument("--min-contrast", type=float, default=18.0, help="Kontras minimum std dev (default: 18)")
     parser.add_argument("--dhash-hamming", type=int, default=2, help="Batas Hamming distance dHash near-duplicate (default: 2)")
-    parser.add_argument("--max-per-class", type=int, default=0, help="Batas atas foto per subfolder (0 = otomatis maksimum seimbang)")
+    parser.add_argument("--max-per-class", type=int, default=0, help="Batas atas foto per subfolder (0 = otomatis maksimum)")
     parser.add_argument("--resize-max", type=int, default=384, help="Sisi terpanjang maksimum JPEG output (default: 384, 0 = asli)")
     parser.add_argument("--jpeg-quality", type=int, default=85, help="Kualitas JPEG output (default: 85)")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 1), help="Jumlah worker paralel")
     args = parser.parse_args()
 
+    mode = choose_mode_interactively() if args.interactive else args.mode
+
     t0 = time.time()
     print("=" * 74, flush=True)
     print("  SELEKSI CITRA BLUR / TIDAK JELAS & PENYEIMBANGAN DATASET DAUN PADI", flush=True)
     print("=" * 74, flush=True)
+    print(f"  Mode   : {mode}", flush=True)
     print(f"  Input  : {args.input_dir}", flush=True)
     print(f"  Output : {args.output_dir}", flush=True)
     print(f"  Report : {args.report_dir}", flush=True)
@@ -766,6 +915,11 @@ def main():
                 tasks.append((str(f), cls, kat, args.eval_size))
 
     print(f"  TOTAL SEBELUM SELEKSI          : {len(tasks):5,d} citra", flush=True)
+    if not tasks:
+        raise SystemExit(
+            f"\n[ERROR] Tidak ada citra ditemukan di '{args.input_dir}'.\n"
+            f"Pastikan folder '{args.input_dir.name}/<Kelas>/<Berpenyakit|Sehat>' sudah terisi citra terlebih dahulu."
+        )
     print(f"\n[1/4] Evaluasi ketajaman (Laplacian + Tenengrad) & hash ({args.workers} workers)...", flush=True)
 
     records: List[ImageAudit] = []
@@ -800,10 +954,11 @@ def main():
             oth = len(sub) - ok - blur - dup
             print(f"      {cls:14s}/{kat:11s} | Awal:{len(sub):5,d} | Lolos:{ok:5,d} | Blur:{blur:4,d} | Dup:{dup:4,d} | Lain:{oth:3,d}", flush=True)
 
-    print("\n[3/4] Menyeimbangkan 1:1 (Berpenyakit == Sehat) & ekspor ke hasil_seleksi/...", flush=True)
-    n_balanced, selected_map = export_balanced_results(
+    print(f"\n[3/4] Ekspor hasil seleksi ke hasil_seleksi/ (mode='{mode}')...", flush=True)
+    counts_out, selected_map = export_selected_results(
         records=records,
         output_dir=args.output_dir,
+        mode=mode,
         max_per_class=args.max_per_class if args.max_per_class > 0 else None,
         resize_max=args.resize_max,
         jpeg_quality=args.jpeg_quality,
@@ -813,7 +968,8 @@ def main():
     summary = generate_reports_and_charts(
         records=records,
         selected_map=selected_map,
-        n_balanced=n_balanced,
+        counts_out=counts_out,
+        mode=mode,
         report_dir=args.report_dir,
         lap_threshold=args.lap_threshold,
         tenengrad_threshold=args.tenengrad_threshold,
@@ -821,13 +977,13 @@ def main():
 
     elapsed = time.time() - t0
     print("\n" + "=" * 74, flush=True)
-    print(f"  SELESAI dalam {elapsed:.1f} detik!", flush=True)
+    print(f"  SELESAI dalam {elapsed:.1f} detik! (Mode: {mode})", flush=True)
     print(f"  Total Sebelum Seleksi           : {summary['total_sebelum_seleksi']:,} citra", flush=True)
     print(f"  Total Dihapus Blur/Tidak Jelas  : {summary['total_dihapus_blur']:,} citra", flush=True)
     print(f"  Total Dihapus Duplikat          : {summary['total_dihapus_duplikat']:,} citra", flush=True)
-    print(f"  Total Hasil Seleksi Seimbang    : {summary['total_hasil_seleksi_keseluruhan']:,} citra", flush=True)
-    print(f"    -> Per Kelas Berpenyakit      : {n_balanced:,} citra (x 5 kelas = {5*n_balanced:,})", flush=True)
-    print(f"    -> Per Kelas Sehat (Unik)     : {n_balanced:,} citra (x 5 kelas = {5*n_balanced:,})", flush=True)
+    print(f"  Total Hasil Seleksi Final       : {summary['total_hasil_seleksi_keseluruhan']:,} citra", flush=True)
+    print(f"    -> Total Berpenyakit          : {summary['total_hasil_seleksi_berpenyakit']:,} citra", flush=True)
+    print(f"    -> Total Sehat (Unik)         : {summary['total_hasil_seleksi_sehat']:,} citra", flush=True)
     print("=" * 74, flush=True)
 
 

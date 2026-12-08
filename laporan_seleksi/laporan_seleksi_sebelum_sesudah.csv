@@ -1,0 +1,11 @@
+Kelas,Kategori,Sebelum_Seleksi,Hapus_Rusak,Hapus_Resolusi_Kecil,Hapus_Gelap_Terang,Hapus_Blur_Tidak_Jelas,Hapus_Duplikat,Lolos_Kualitas,Hasil_Seleksi_Final,Mean_Laplacian_Sebelum,Mean_Laplacian_Sesudah
+Bercak,Berpenyakit,6382,0,8,380,2440,1869,1685,821,437.84,2240.71
+Bercak,Sehat,1958,0,0,203,329,406,1020,821,532.1,1065.25
+Blas,Berpenyakit,12662,1,0,1277,2281,4905,4198,821,405.46,2790.2
+Blas,Sehat,1958,0,0,228,324,526,880,821,519.59,1019.37
+Hawar Daun,Berpenyakit,6398,0,0,33,1366,3182,1817,821,408.49,1516.01
+Hawar Daun,Sehat,1957,0,0,196,371,595,795,821,476.58,896.87
+Hawar Pelepah,Berpenyakit,3765,0,0,0,80,2421,1264,821,394.02,534.78
+Hawar Pelepah,Sehat,1957,0,0,227,337,681,712,821,520.3,975.6
+Tungro,Berpenyakit,5852,0,0,647,1461,1590,2154,821,579.04,2555.5
+Tungro,Sehat,1957,0,0,197,339,722,699,821,542.74,991.45

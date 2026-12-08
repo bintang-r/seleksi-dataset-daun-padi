@@ -1,0 +1,6 @@
+Kelas_Penyakit,Sebelum_Berpenyakit,Sebelum_Sehat,Dihapus_Blur_Berpenyakit,Dihapus_Blur_Sehat,Sesudah_Berpenyakit,Sesudah_Sehat,Selisih_Final,Rasio_Final,Mean_Laplacian_Berpenyakit,Mean_Laplacian_Sehat
+Bercak,6382,1958,2440,329,821,821,0,1 : 1,2240.71,1065.25
+Blas,12662,1958,2281,324,821,821,0,1 : 1,2790.2,1019.37
+Hawar Daun,6398,1957,1366,371,821,821,0,1 : 1,1516.01,896.87
+Hawar Pelepah,3765,1957,80,337,821,821,0,1 : 1,534.78,975.6
+Tungro,5852,1957,1461,339,821,821,0,1 : 1,2555.5,991.45
